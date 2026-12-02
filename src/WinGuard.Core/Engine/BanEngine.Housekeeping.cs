@@ -203,6 +203,7 @@ public sealed partial class BanEngine
 
         _fallbackCounts.Trim(now - settings.ExpireTime);
         TrimRdpDedup(now);
+        TrimWidenings(now);
         await RetryUnsavedBansAsync(now, ct).ConfigureAwait(false);
 
         var dueBans = await _store.GetDueBansAsync(now, ct).ConfigureAwait(false);
@@ -341,6 +342,7 @@ public sealed partial class BanEngine
         // Ahead of report-only: rules left from before that mode can be what locked someone out.
         if (IsDisarmed)
         {
+            NoteRulesOutstanding();
             KeepFirewallClear();
             return;
         }
@@ -349,6 +351,7 @@ public sealed partial class BanEngine
         // the store become enforced the moment report-only is switched off, right here).
         if (_settingsAccessor().ReportOnly)
         {
+            NoteRulesOutstanding();
             return;
         }
 
@@ -390,12 +393,16 @@ public sealed partial class BanEngine
         var orphans = blockedSet.Count(target => !expectedSet.Contains(target));
         if (missing == 0 && orphans == 0)
         {
+            NoteRulesWritten(NowUtc());
             return;
         }
 
         // Self-heal after a reboot or firewall reset, enforce newly blacklisted subnets, apply changed
         // port settings and remove orphan rules, all in one go: one write per rule, not one per address.
         _logger.LogInformation("Reconciling firewall rules: {Missing} target(s) missing, {Orphans} orphan(s).", missing, orphans);
-        TryFirewall(() => _firewall.SyncRules(expected), "reconcile", $"{expected.Count} target(s)");
+        if (TryFirewall(() => _firewall.SyncRules(expected), "reconcile", $"{expected.Count} target(s)"))
+        {
+            NoteRulesWritten(NowUtc());
+        }
     }
 }

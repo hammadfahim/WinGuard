@@ -5,6 +5,26 @@ All notable changes to WinGuard are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A log folder that was not there at the first poll (its volume offline, or an empty mount point)
+  no longer has its files read from the first line when it appears. For a custom source that
+  counted years of old failures as new and banned every address in them. A file is now read from
+  its start only if it was created and written after its source began being watched.
+- A ban on some ports only is no longer widened to all ports, with a higher tier, by the failures
+  still arriving when its rule is first written: after report-only mode is switched off, after a
+  disarm ends, or right after the ban was widened to a second engine.
+- An RDP exclusion rule about accounts or logon types is no longer beaten by event order. When the
+  RdpCoreTS 140 of an attempt arrived before its Security 4625 and crossed the threshold, the
+  address was banned before the rule could be applied. With such a rule configured, a 140 that
+  would ban now waits three seconds for its 4625.
+- A settings change reaches the firewall when it is saved, not at the next housekeeping pass:
+  switching report-only off enforces the recorded bans at once, and a new housekeeping interval
+  no longer waits out the old one.
+- A per-protocol threshold of 0 or less falls back to the global threshold. It used to ban at the
+  first failure.
+- A `null` entry among the custom or FTP sources is dropped when settings are loaded.
+
 ## [0.3.3] — 2026-11-12
 
 ### Added

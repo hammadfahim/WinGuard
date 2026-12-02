@@ -360,6 +360,9 @@ public sealed partial class IpcRequestHandler
         }
 
         await _settings.ApplyAsync(parameters.Settings, ct).ConfigureAwait(false);
+
+        // Not at the next housekeeping pass: switching report-only off has to enforce now.
+        await _engine.ApplySettingsChangeAsync(ct).ConfigureAwait(false);
         return IpcResponse.Success(request.Id, _settings.Current);
     }
 
