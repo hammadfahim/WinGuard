@@ -315,7 +315,7 @@ public sealed class FtpLogDetector : IDetector
             foreach (var file in watched.Files)
             {
                 activeFiles.Add(file);
-                var lines = _tailer.ReadNewLines(file, readFromStartIfNew: watched.ReadNewFilesFromStart);
+                var lines = _tailer.ReadNewLines(file, readFromStartIfNew: watched.ReadFromStart(file));
 
                 // Only for a file that has new lines: a log folder can hold years of old logs.
                 if (source.Kind != FtpServerKind.FileZilla && lines.Count > 0)

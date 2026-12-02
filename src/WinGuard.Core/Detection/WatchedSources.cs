@@ -4,15 +4,31 @@ namespace WinGuard.Core.Detection;
 /// <param name="Files">The files to read this cycle; empty while the source cannot be listed.</param>
 /// <param name="ReadNewFilesFromStart">
 /// Whether a file the tailer has not seen before is new content (the next daily log) rather than
-/// history. True only for a source that was polled before and has been readable since.
+/// history. True only for a source that was polled before, had files and has been readable since.
 /// </param>
 /// <param name="BecameUnavailable">The source could be listed last cycle and cannot be now.</param>
 /// <param name="Returned">The source cannot have been listed for a while and can be again.</param>
+/// <param name="NewSinceUtc">
+/// Set on the cycle a watched source shows files after having had none. Its files cannot all be
+/// taken for new: see <see cref="ReadFromStart"/>.
+/// </param>
 internal readonly record struct WatchedSourceFiles(
     IReadOnlyList<string> Files,
     bool ReadNewFilesFromStart,
     bool BecameUnavailable,
-    bool Returned);
+    bool Returned,
+    DateTime? NewSinceUtc = null)
+{
+    /// <summary>
+    /// Whether the tailer should read this file from its first line if it has not seen it before.
+    /// Where a source had no files until now, that holds only for a file created and written since
+    /// the source began being watched: a log the application has just started. Files older than
+    /// that were already there, out of sight (a volume that came online, a folder that was restored
+    /// or moved into place), and are history.
+    /// </summary>
+    public bool ReadFromStart(string file) =>
+        ReadNewFilesFromStart || (NewSinceUtc is { } since && WatchedSources.WrittenSince(file, since));
+}
 
 /// <summary>
 /// Remembers, from one poll cycle to the next, which log sources were being watched and which files
@@ -32,12 +48,32 @@ internal readonly record struct WatchedSourceFiles(
 /// files it did not have before are treated as history too, since nothing says whether they were
 /// written or restored while it was away.
 /// </para>
+/// <para>
+/// A source that has had no files so far is the same question from the other side: its log may not
+/// exist yet, or its volume was not online when the service started (or was an empty mount point).
+/// When files show up, each one is judged by its own timestamps, see
+/// <see cref="WatchedSourceFiles.ReadFromStart"/>.
+/// </para>
 /// Not thread-safe: owned by one detector's poll loop.
 /// </summary>
 internal sealed class WatchedSources
 {
+    /// <summary>
+    /// File times come from a coarser clock than the one read here, and FAT keeps write times to two
+    /// seconds, so a file written right after its source was first polled can look slightly older.
+    /// </summary>
+    private static readonly TimeSpan ClockSlack = TimeSpan.FromSeconds(3);
+
+    private readonly TimeProvider _timeProvider;
     private Dictionary<string, SourceState> _previous = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, SourceState> _current = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Creates the memory.</summary>
+    /// <param name="timeProvider">Says when a source began being watched; the system clock when null.</param>
+    public WatchedSources(TimeProvider? timeProvider = null)
+    {
+        _timeProvider = timeProvider ?? TimeProvider.System;
+    }
 
     /// <summary>How many sources the last finished cycle saw.</summary>
     public int Count => _previous.Count;
@@ -55,19 +91,32 @@ internal sealed class WatchedSources
     public WatchedSourceFiles Resolve(string sourceKey, string? pathOrGlob, string defaultFolderPattern)
     {
         var known = _previous.TryGetValue(sourceKey, out var before);
+        var watchedSince = known ? before!.WatchedSinceUtc : _timeProvider.GetUtcNow().UtcDateTime;
         if (!LogFileTailer.TryResolveFiles(pathOrGlob, defaultFolderPattern, out var files))
         {
             // Only a source that had files has positions worth keeping. One that never had any
-            // (its log does not exist yet) stays an ordinary watched source, so the file is read
-            // from its first line when it is created.
+            // (its log does not exist yet) stays an ordinary watched source.
             var held = known ? before!.Files : [];
             var wasUnavailable = known && before!.Unavailable;
-            _current[sourceKey] = new SourceState(held, Unavailable: held.Count > 0);
+            _current[sourceKey] = new SourceState(held, Unavailable: held.Count > 0, watchedSince);
             return new WatchedSourceFiles([], ReadNewFilesFromStart: false, BecameUnavailable: held.Count > 0 && !wasUnavailable, Returned: false);
         }
 
         var returned = known && before!.Unavailable;
-        _current[sourceKey] = new SourceState(files, Unavailable: false);
+        _current[sourceKey] = new SourceState(files, Unavailable: false, watchedSince);
+
+        // No files until now: a log just created is read from its first line, anything older than
+        // the watch is history that only now came into view.
+        if (known && !returned && before!.Files.Count == 0)
+        {
+            return new WatchedSourceFiles(
+                files,
+                ReadNewFilesFromStart: false,
+                BecameUnavailable: false,
+                Returned: false,
+                NewSinceUtc: files.Count > 0 ? watchedSince - ClockSlack : null);
+        }
+
         return new WatchedSourceFiles(files, ReadNewFilesFromStart: known && !returned, BecameUnavailable: false, Returned: returned);
     }
 
@@ -85,5 +134,23 @@ internal sealed class WatchedSources
         _current.Clear();
     }
 
-    private sealed record SourceState(IReadOnlyList<string> Files, bool Unavailable);
+    /// <summary>
+    /// True when the file was both created and last written no earlier than <paramref name="sinceUtc"/>.
+    /// A copy keeps its old write time and a file on a volume that came online keeps both, so
+    /// neither passes. A file that cannot be examined is not taken for new.
+    /// </summary>
+    internal static bool WrittenSince(string file, DateTime sinceUtc)
+    {
+        try
+        {
+            var info = new FileInfo(file);
+            return info.Exists && info.CreationTimeUtc >= sinceUtc && info.LastWriteTimeUtc >= sinceUtc;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
+    private sealed record SourceState(IReadOnlyList<string> Files, bool Unavailable, DateTime WatchedSinceUtc);
 }

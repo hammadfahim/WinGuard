@@ -283,7 +283,8 @@ public sealed class PortProfilesTests
         Assert.Empty(settings.Rdp.BlockedPorts);
         Assert.Empty(settings.BlocklistFiles);
         Assert.Empty(settings.Ftp.PassivePortRange);
-        Assert.Empty(settings.CustomSources[1].BlockedPorts);
+        // The null entry goes: whatever walks the sources would throw on it.
+        Assert.Empty(Assert.Single(settings.CustomSources).BlockedPorts);
     }
 
     [Theory]

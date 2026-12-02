@@ -68,6 +68,14 @@ public static class ExclusionEvaluator
         return false;
     }
 
+    /// <summary>
+    /// True when a rule tests something other than the <c>IpAddress</c> field: the user name, the
+    /// logon type. Such a rule can only be judged from a 4625, never from an event carrying just an IP.
+    /// </summary>
+    /// <param name="rules">The configured exclusion rules.</param>
+    public static bool HasRulesBeyondIp(IEnumerable<string>? rules) =>
+        rules is not null && rules.Any(rule => !string.IsNullOrWhiteSpace(rule) && !IsIpOnlyRule(rule));
+
     private static bool IsIpOnlyRule(string rule)
     {
         foreach (var rawCondition in rule.Split(','))

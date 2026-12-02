@@ -314,6 +314,22 @@ public sealed class IpcRequestHandlerTests
     }
 
     [Fact]
+    public async Task Switching_report_only_off_enforces_the_recorded_bans_before_the_request_is_answered()
+    {
+        await using var h = await Harness.StartAsync();
+        var settings = await h.GetAsync<WinGuardSettings>(IpcMethods.GetSettings);
+        settings.ReportOnly = true;
+        await h.SendAsync(IpcMethods.UpdateSettings, new UpdateSettingsParams { Settings = settings });
+        await h.SendAsync(IpcMethods.BlockNow, new BlockNowParams { Ip = "203.0.113.7" });
+        Assert.DoesNotContain("203.0.113.7", h.Firewall.Blocked);
+
+        settings.ReportOnly = false;
+        await h.SendAsync(IpcMethods.UpdateSettings, new UpdateSettingsParams { Settings = settings });
+
+        Assert.Contains("203.0.113.7", h.Firewall.Blocked);
+    }
+
+    [Fact]
     public async Task Settings_round_trip_and_take_effect()
     {
         await using var h = await Harness.StartAsync();

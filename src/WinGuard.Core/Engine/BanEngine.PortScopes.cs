@@ -30,11 +30,65 @@ public sealed partial class BanEngine
     /// SMB or WinRM, and each failure would be passed over as "already banned". A ban on all ports
     /// has nothing left to add. Report-only and disarmed block nothing, so failures prove nothing.
     /// </summary>
-    private bool CameAroundScopedBan(BanEntry ban, FailedLogin failed, WinGuardSettings settings) =>
-        !failed.IsReplayed
-        && !FirewallFrozen
-        && !EnforcedPorts(ban, settings).IsAll
-        && failed.TimestampUtc > ban.BannedAtUtc + ScopedBanSettleTime;
+    /// <remarks>
+    /// The settle time runs from when the ban's rule was last written, which is not always when the
+    /// ban was made: a ban recorded in report-only mode or during a disarm gets its rule when
+    /// enforcement resumes, and a widened ban gets a new one. Measured from the ban's start, the
+    /// failures still on their way at that moment counted as coming around it, and one ordinary
+    /// burst widened the ban to all ports and raised its tier.
+    /// </remarks>
+    private bool CameAroundScopedBan(BanEntry ban, FailedLogin failed, WinGuardSettings settings)
+    {
+        if (failed.IsReplayed || FirewallFrozen || _rulesOutstanding || EnforcedPorts(ban, settings).IsAll)
+        {
+            return false;
+        }
+
+        var enforcedSince = ban.BannedAtUtc;
+        if (_enforcementResumedUtc > enforcedSince)
+        {
+            enforcedSince = _enforcementResumedUtc;
+        }
+
+        if (_widenedUtc.TryGetValue(ban.IpAddress, out var widened) && widened > enforcedSince)
+        {
+            enforcedSince = widened;
+        }
+
+        return failed.TimestampUtc > enforcedSince + ScopedBanSettleTime;
+    }
+
+    // True from the moment a ban may lack its rule (it was made, or the rules were cleared, while
+    // the firewall was frozen) until a reconcile has written the rules again. Under _gate.
+    private bool _rulesOutstanding;
+
+    // When that reconcile ran: no rule written by it is older than this. Under _gate.
+    private DateTime _enforcementResumedUtc = DateTime.MinValue;
+
+    // When a ban was last widened, for as long as that matters. Under _gate.
+    private readonly Dictionary<string, DateTime> _widenedUtc = new(StringComparer.Ordinal);
+
+    /// <summary>Notes that the firewall is not being written, so a ban may be without its rule.</summary>
+    private void NoteRulesOutstanding() => _rulesOutstanding = true;
+
+    /// <summary>Notes that the firewall holds every ban's rule again. Call under the gate.</summary>
+    private void NoteRulesWritten(DateTime now)
+    {
+        if (_rulesOutstanding)
+        {
+            _rulesOutstanding = false;
+            _enforcementResumedUtc = now;
+        }
+    }
+
+    /// <summary>Forgets widenings too old to matter. Call under the gate.</summary>
+    private void TrimWidenings(DateTime now)
+    {
+        foreach (var ip in _widenedUtc.Where(pair => now - pair.Value > ScopedBanSettleTime + ScopedBanSettleTime).Select(pair => pair.Key).ToList())
+        {
+            _widenedUtc.Remove(ip);
+        }
+    }
 
     /// <summary>
     /// Extends a ban to the ports of an engine whose threshold the address crossed while banned. This
@@ -63,6 +117,7 @@ public sealed partial class BanEngine
 
         // Enforce first: a database problem must never leave an attacker unblocked.
         TryBlock(ip, ports);
+        _widenedUtc[ip] = now;
         await SaveBanAsync(widened, ct).ConfigureAwait(false);
         _offenses.Set(ip, offense, now);
         await SaveOffenseCountsAsync(ct).ConfigureAwait(false);

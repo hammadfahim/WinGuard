@@ -108,6 +108,7 @@ public sealed partial class BanEngine
 
         // Also after a restart: rules may have come back through anything but this engine. A clear
         // that fails here is tried again by the reconcile pass.
+        NoteRulesOutstanding();
         TryFirewall(_firewall.ClearAll, "clear", "all rules");
         _logger.LogWarning("Break-glass: disarmed until {Until:u}{By}. No firewall rules are held until then.", until, by);
         await AddBreakGlassEventAsync($"{WinGuardEventIds.DisarmedPrefix}until {until:u}{by}: all WinGuard firewall rules removed, bans are recorded but NOT enforced.", ct).ConfigureAwait(false);

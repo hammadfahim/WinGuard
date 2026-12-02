@@ -280,7 +280,7 @@ public sealed class CustomLogDetector : IDetector
 
                 // A file new to the tailer but under a known source appeared since the last poll,
                 // so all of it is recent for a source added at the same moment too.
-                watched.ReadFromStartIfNew |= resolved.ReadNewFilesFromStart;
+                watched.ReadFromStartIfNew |= resolved.ReadFromStart(file);
                 watched.CrLfRecords |= CustomSourceRecipes.UsesCrLfRecords(source.Regex);
                 watched.Sources.Add(active);
             }

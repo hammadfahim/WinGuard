@@ -89,11 +89,14 @@ public sealed class WinGuardSettings
     /// <summary>Effective threshold for a protocol (per-protocol override wins).</summary>
     public int ThresholdFor(ProtocolSource source) => source switch
     {
-        ProtocolSource.Rdp => Rdp.Threshold ?? FailedLoginThreshold,
-        ProtocolSource.MsSql => MsSql.Threshold ?? FailedLoginThreshold,
-        ProtocolSource.Ftp => Ftp.Threshold ?? FailedLoginThreshold,
+        ProtocolSource.Rdp => OverrideOr(Rdp.Threshold),
+        ProtocolSource.MsSql => OverrideOr(MsSql.Threshold),
+        ProtocolSource.Ftp => OverrideOr(Ftp.Threshold),
         _ => FailedLoginThreshold,
     };
+
+    // An override of 0 or less is not "ban at the first failure": it is no override.
+    private int OverrideOr(int? threshold) => threshold is > 0 ? threshold.Value : FailedLoginThreshold;
 
     /// <summary>Effective count window for a protocol (per-protocol override wins).</summary>
     public TimeSpan CountWindowFor(ProtocolSource source) => source switch
@@ -127,8 +130,9 @@ public sealed class WinGuardSettings
         MsSql ??= new();
         Ftp ??= new();
         Notifications ??= new();
-        CustomSources ??= [];
-        Ftp.Sources ??= [];
+        // A null entry (hand-edited or IPC JSON) would throw wherever the sources are walked.
+        CustomSources = (CustomSources ?? []).Where(source => source is not null).ToList();
+        Ftp.Sources = (Ftp.Sources ?? []).Where(source => source is not null).ToList();
         MsSql.IgnoreMessagePatterns ??= [];
         Rdp.ExclusionRules ??= [];
         BlockedPorts ??= [];
@@ -173,6 +177,9 @@ public sealed class WinGuardSettings
         }
 
         FailedLoginThreshold = Math.Max(1, FailedLoginThreshold);
+        Rdp.Threshold = NormalizeThreshold(Rdp.Threshold);
+        MsSql.Threshold = NormalizeThreshold(MsSql.Threshold);
+        Ftp.Threshold = NormalizeThreshold(Ftp.Threshold);
         EventRetentionDays = Math.Clamp(EventRetentionDays <= 0 ? Defaults.EventRetentionDays : EventRetentionDays, 1, 3650);
         BanHistoryRetentionDays = Math.Clamp(BanHistoryRetentionDays <= 0 ? Defaults.BanHistoryRetentionDays : BanHistoryRetentionDays, 1, 3650);
         MaxAddressesPerRule = Math.Clamp(MaxAddressesPerRule, 1, Defaults.MaxAddressesPerRule);
@@ -226,6 +233,9 @@ public sealed class WinGuardSettings
         Notifications.RateLimitPerMinute = Math.Clamp(
             Notifications.RateLimitPerMinute <= 0 ? 20 : Notifications.RateLimitPerMinute, 1, 1000);
     }
+
+    // The engine clamps a threshold to at least 1, so a stray 0 would ban at the first failure.
+    private static int? NormalizeThreshold(int? threshold) => threshold is > 0 ? threshold : null;
 
     private static TimeSpan? NormalizeWindow(TimeSpan? window, TimeSpan max) =>
         window is { } value && value > TimeSpan.Zero ? Min(value, max) : null;

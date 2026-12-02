@@ -354,6 +354,23 @@ public sealed partial class BanEngine
     }
 
     /// <summary>
+    /// Brings the engine in line with settings that were just changed, instead of at the next
+    /// housekeeping pass: bans recorded in report-only mode get their rules the moment the mode is
+    /// switched off, changed port profiles and blocklist files reach the firewall, and the
+    /// housekeeping timer starts over with the interval now configured.
+    /// </summary>
+    public async Task ApplySettingsChangeAsync(CancellationToken ct = default)
+    {
+        // One pending restart is enough, however many changes arrive during a pass.
+        if (_restartWait.CurrentCount == 0)
+        {
+            _restartWait.Release();
+        }
+
+        await HousekeepOnceAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// Reloads the whitelist/blacklist matcher from the store so a list change made over IPC takes
     /// effect immediately, without running a full housekeeping pass.
     /// </summary>
@@ -941,6 +958,31 @@ public sealed partial class BanEngine
             return;
         }
 
+        // A 140 does not say which account was tried, so it cannot be held against the exclusion
+        // rules that name one. The 4625 of the same attempt can, and it may still be on its way.
+        if (!alreadyCounted && AwaitsLogonEvent(failed, settings) && DeferVerdict(failed, now, ct))
+        {
+            _logger.LogDebug("Holding the verdict on {Ip} until the 4625 of this attempt has had time to arrive.", ip);
+            return;
+        }
+
+        await EnforceVerdictAsync(failed, count, rule, current, rowKnown, isBanned, settings, now, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Bans an address whose failures crossed the threshold or fired a rule, or widens the ban it has. Call under the gate.</summary>
+    private async Task EnforceVerdictAsync(
+        FailedLogin failed,
+        int count,
+        string? rule,
+        BanEntry? current,
+        bool rowKnown,
+        bool isBanned,
+        WinGuardSettings settings,
+        DateTime now,
+        CancellationToken ct)
+    {
+        var ip = failed.IpAddress;
+
         // Until the lists load this may be a whitelisted administrator, and a block rule would lock
         // them out. That leaves attackers free for now, so the failures stay counted: the next one
         // after the lists load bans.
@@ -1386,15 +1428,17 @@ public sealed partial class BanEngine
         return prior + 1;
     }
 
-    private void TryFirewall(Action action, string operation, string ip)
+    private bool TryFirewall(Action action, string operation, string ip)
     {
         try
         {
             action();
+            return true;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Firewall {Operation} failed for {Ip}.", operation, ip);
+            return false;
         }
     }
 
@@ -1407,6 +1451,7 @@ public sealed partial class BanEngine
     {
         if (FirewallFrozen)
         {
+            NoteRulesOutstanding();
             return;
         }
 
@@ -1529,6 +1574,33 @@ public sealed partial class BanEngine
         }
     }
 
+    // Released to make the housekeeping loop start its wait over with the interval now in force.
+    private readonly SemaphoreSlim _restartWait = new(0);
+
+    /// <summary>
+    /// Waits out a housekeeping interval. Returns <see langword="false"/> when the wait was cut short
+    /// because the settings changed, and the caller should start over with the new interval.
+    /// </summary>
+    private async Task<bool> WaitForNextPassOrRestartAsync(TimeSpan interval, CancellationToken ct)
+    {
+        using var either = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var wait = WaitForNextPassAsync(interval, either.Token);
+        var restart = _restartWait.WaitAsync(either.Token);
+        await Task.WhenAny(wait, restart).ConfigureAwait(false);
+        either.Cancel();
+        try
+        {
+            await Task.WhenAll(wait, restart).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // The one that lost.
+        }
+
+        ct.ThrowIfCancellationRequested();
+        return !restart.IsCompletedSuccessfully;
+    }
+
     private async Task HousekeepingLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
@@ -1541,7 +1613,11 @@ public sealed partial class BanEngine
 
             try
             {
-                await WaitForNextPassAsync(interval, ct).ConfigureAwait(false);
+                // Cut short by a settings change: that did its own pass, and the interval may be new.
+                if (!await WaitForNextPassOrRestartAsync(interval, ct).ConfigureAwait(false))
+                {
+                    continue;
+                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
